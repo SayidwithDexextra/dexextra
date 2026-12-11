@@ -1825,7 +1825,7 @@ Deno.serve(async (req) => {
       });
     }
     // Log environment variables for diagnostics (admin-only actions)
-    const envStatus = action ? logEnvironmentVariables() : {};
+    const envStatus = action && action !== "sweep" ? logEnvironmentVariables() : {};
     
     if (action === "backfill") {
       const marketId = url.searchParams.get("market");
@@ -1842,6 +1842,49 @@ Deno.serve(async (req) => {
         }),
         { headers: { "content-type": "application/json" } }
       );
+    }
+
+    // Safety-net sweep (2026-12-11): liquidation checks are otherwise event-driven only
+    // (Alchemy LiquidationDirectv2). A missed/failed delivery would leave an under-water
+    // position unchecked until the next order-book event. pg_cron job liq-safety-sweep calls this every 15 min.
+    if (action === "sweep") {
+      const supabaseSweep =
+        SUPABASE_URL && SUPABASE_KEY
+          ? createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { autoRefreshToken: false, persistSession: false } })
+          : null;
+      if (!supabaseSweep) {
+        return new Response(JSON.stringify({ error: "no_supabase" }), { status: 500, headers: { "content-type": "application/json" } });
+      }
+      const { data: mkts, error: mErr } = await supabaseSweep
+        .from("markets")
+        .select("id, market_address, market_id_bytes32, market_status, is_active")
+        .not("market_address", "is", null)
+        .not("market_id_bytes32", "is", null);
+      if (mErr) {
+        return new Response(JSON.stringify({ error: mErr.message }), { status: 500, headers: { "content-type": "application/json" } });
+      }
+      const swept: any[] = [];
+      for (const m of mkts || []) {
+        const st = String(m.market_status || "").toUpperCase();
+        if (st === "SETTLED" || st === "ARCHIVED" || st === "FAILED") continue;
+        const marketHex = normalizeHex32(String(m.market_id_bytes32));
+        if (!marketHex) continue;
+        const mark = await fetchOnchainKernelPrice(String(m.market_address), traceId);
+        if (!mark) {
+          swept.push({ market: m.id, skipped: "no_mark" });
+          continue;
+        }
+        try {
+          const r = await findCandidatesAndLiquidate(mark, { supabase: supabaseSweep, traceId, marketUuid: m.id, marketHex });
+          swept.push({ market: m.id, mark: mark.toString(), ...r });
+        } catch (e: any) {
+          swept.push({ market: m.id, error: String(e?.message || e).slice(0, 160) });
+        }
+      }
+      log(traceId, "🧹", `Sweep done: ${swept.length} markets`);
+      return new Response(JSON.stringify({ status: "ok", action: "sweep", traceId, markets: swept }), {
+        headers: { "content-type": "application/json" },
+      });
     }
 
     if (action === "env" || action === "check") {
