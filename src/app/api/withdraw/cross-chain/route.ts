@@ -7,6 +7,7 @@ import {
   failOrRequeueWithdrawalJob,
   completeWithdrawalJob,
 } from '@/lib/withdrawalJobs'
+import { verifyWithdrawAuth } from '@/lib/withdrawAuth'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -107,6 +108,13 @@ export async function POST(request: NextRequest) {
     )
   }
 
+  // Only the wallet owner may start a withdrawal (signed request, see withdrawAuth.ts).
+  const authResult = await verifyWithdrawAuth(body)
+  if (!authResult.ok) {
+    console.warn(`${tag} rejected unauthenticated request`, { user, status: authResult.status, error: authResult.error })
+    return NextResponse.json({ error: authResult.error }, { status: authResult.status })
+  }
+
   const spokeCfg = getSpokeConfig(targetChainId)
   const amountWei = ethers.parseUnits(amount, 6)
 
@@ -151,6 +159,7 @@ export async function POST(request: NextRequest) {
         spokeInbox: spokeInboxAddr.toLowerCase(),
         hubOutbox: hubOutboxAddr.toLowerCase(),
         collateralHub: collateralHubAddr.toLowerCase(),
+        auth_nonce: authResult.nonce,
       },
       maxAttempts: 8,
     })
