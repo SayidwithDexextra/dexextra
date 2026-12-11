@@ -537,10 +537,6 @@ export function MetricSourceBubble({
                   href={focusedSource.url}
                   target="_blank"
                   rel="noopener noreferrer"
-                  onClick={(e) => {
-                    const w = window.open(focusedSource.url, '_blank', 'noopener,noreferrer');
-                    if (w) e.preventDefault();
-                  }}
                   className="inline-flex h-9 items-center justify-center rounded-xl border border-white/10 bg-white/5 px-4 text-sm font-medium text-white/90 hover:bg-white/7 transition-colors"
                 >
                   View
