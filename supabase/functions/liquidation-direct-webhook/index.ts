@@ -15,12 +15,41 @@ const RPC_URL = Deno.env.get("HUB_RPC_URL") || Deno.env.get("RPC_URL") || "";
 const CORE_VAULT = Deno.env.get("CORE_VAULT_ADDRESS") || "";
 
 // ============ Environment Variable Diagnostics ============
+// Strip API keys from RPC URLs (e.g. Alchemy puts the key in the path).
+function redactRpcUrl(url: string | undefined | null): string {
+  if (!url) return "";
+  try {
+    const u = new URL(url);
+    return `${u.protocol}//${u.host}/<redacted>`;
+  } catch {
+    return "<redacted>";
+  }
+}
+
+// SECURITY (2026-12-11): diagnostic/backfill GET actions used to be public. They now
+// require the project's service-role key as a Bearer token.
+function isAdminRequest(req: Request): boolean {
+  const auth = req.headers.get("authorization") || "";
+  const token = auth.replace(/^Bearer\s+/i, "").trim();
+  if (!token) return false;
+  const allowed = [
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
+    Deno.env.get("SUPABASE_SERVICE_KEY") || "",
+  ].filter(Boolean);
+  const enc = new TextEncoder();
+  return allowed.some((k) => {
+    const a = enc.encode(k);
+    const b = enc.encode(token);
+    if (a.length !== b.length) return false;
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+    return diff === 0;
+  });
+}
+
 function logEnvironmentVariables() {
-  const maskSecret = (val: string | undefined, showChars = 6): string => {
-    if (!val) return "❌ NOT SET";
-    if (val.length <= showChars * 2) return "✅ SET (masked)";
-    return `✅ SET: ${val.slice(0, showChars)}...${val.slice(-showChars)}`;
-  };
+  // SECURITY (2026-12-11): never expose any part of a secret, not even a prefix/suffix.
+  const maskSecret = (val: string | undefined): string => (val ? "✅ SET" : "❌ NOT SET");
 
   const envStatus = {
     // Supabase
@@ -34,8 +63,8 @@ function logEnvironmentVariables() {
     LIQUIDATION_DIRECT_SIGN_IN_KEY: maskSecret(Deno.env.get("LIQUIDATION_DIRECT_SIGN_IN_KEY")),
     
     // On-chain RPC
-    HUB_RPC_URL: Deno.env.get("HUB_RPC_URL") ? `✅ ${Deno.env.get("HUB_RPC_URL")}` : "❌ NOT SET",
-    RPC_URL: Deno.env.get("RPC_URL") ? `✅ ${Deno.env.get("RPC_URL")}` : "❌ NOT SET",
+    HUB_RPC_URL: Deno.env.get("HUB_RPC_URL") ? `✅ ${redactRpcUrl(Deno.env.get("HUB_RPC_URL"))}` : "❌ NOT SET",
+    RPC_URL: Deno.env.get("RPC_URL") ? `✅ ${redactRpcUrl(Deno.env.get("RPC_URL"))}` : "❌ NOT SET",
     
     // Contract addresses
     CORE_VAULT_ADDRESS: Deno.env.get("CORE_VAULT_ADDRESS") ? `✅ ${Deno.env.get("CORE_VAULT_ADDRESS")}` : "❌ NOT SET",
@@ -117,7 +146,7 @@ function logEnvironmentVariables() {
     supabaseUrl: SUPABASE_URL,
     supabaseKey: SUPABASE_KEY ? "SET" : "NOT SET",
     signingKey: SIGNING_KEY ? "SET" : "NOT SET",
-    rpcUrl: RPC_URL,
+    rpcUrl: redactRpcUrl(RPC_URL),
     coreVault: CORE_VAULT,
     smallPoolCount: getSmallPool().length,
     bigPoolCount: getBigPool().length,
@@ -298,6 +327,19 @@ function isInsufficientFundsError(err: any): boolean {
     msg.includes("insufficient balance") ||
     msg.includes("sender doesn't have enough funds") ||
     msg.includes("not enough funds")
+  );
+}
+
+// Nonce collisions/gaps are relayer-specific: another relayer can still succeed.
+function isNonceError(err: any): boolean {
+  const msg = String(err?.reason || err?.shortMessage || err?.message || err || "").toLowerCase();
+  return (
+    msg.includes("nonce too low") ||
+    msg.includes("nonce too high") ||
+    msg.includes("invalid nonce") ||
+    msg.includes("nonce has already been used") ||
+    msg.includes("replacement transaction underpriced") ||
+    msg.includes("already known")
   );
 }
 
@@ -1337,6 +1379,15 @@ async function findCandidatesAndLiquidate(
   // BATCH FETCH: Get all positions in parallel batches
   const positionMap = await batchFetchPositions(publicClient, allUsers, marketHexTyped, traceId);
   
+  // Queued rows whose trader no longer has an on-chain position never appear in
+  // positionMap (batchFetchPositions drops size==0), so close them here.
+  for (const q of queuedUsers) {
+    if (!positionMap.has(q.toLowerCase())) {
+      await markQueuedLiquidationComplete(supabase, q, marketHexTyped, traceId);
+      log(traceId, "📋", `Removed ${q.slice(0, 8)} from queue (position closed)`);
+    }
+  }
+
   // IDENTIFY LIQUIDATABLE: Score and sort by urgency
   const candidates: LiqCandidate[] = [];
   
@@ -1450,11 +1501,17 @@ async function findCandidatesAndLiquidate(
           }
           return { status: "skipped", wallet: walletHex, reason: "position_gone" };
         }
-        // Generic sim failure — increment attempts only for queued rows.
+        // Generic sim failure (e.g. no opposite-side liquidity, RPC blip). The position
+        // is past its liquidation price, so keep it in the retry queue instead of
+        // dropping it until the next order-book event. Rows that exhaust their
+        // attempts end as status='failed', which flags under-water positions.
+        const errMsg = simErr?.shortMessage || simErr?.message || "simulation_failed";
         if (isQueued) {
-          const errMsg = simErr?.shortMessage || simErr?.message || "simulation_failed";
           await incrementQueuedLiquidationAttempts(supabase, walletHex, marketHexTyped, errMsg.slice(0, 200), traceId);
+        } else {
+          await enqueueLiqFailure({ supabase, wallet: walletHex, marketHex: marketHexTyped, error: `sim_fail:${errMsg}`.slice(0, 200), traceId, priority: 1 });
         }
+        log(traceId, "⚠️", `${walletHex.slice(0, 8)} liquidatable but simulation failed: ${errMsg.slice(0, 80)}`);
         return { status: "skipped", wallet: walletHex, reason: "simulation_failed" };
       }
 
@@ -1495,6 +1552,10 @@ async function findCandidatesAndLiquidate(
         } catch (sendErr: any) {
           if (isInsufficientFundsError(sendErr)) {
             markLowBalance(relayer.address);
+            continue;
+          }
+          if (isNonceError(sendErr)) {
+            logStep(traceId, "NONCE_ERR_NEXT_RELAYER", { relayer: relayer.address, err: String(sendErr?.shortMessage || sendErr?.message || "").slice(0, 120) });
             continue;
           }
           const errMsg = sendErr?.shortMessage || sendErr?.message || String(sendErr);
@@ -1755,11 +1816,16 @@ Deno.serve(async (req) => {
   const url = new URL(req.url);
 
   if (req.method === "GET") {
-    // Log environment variables for diagnostics
-    const envStatus = logEnvironmentVariables();
-    
     // Check for backfill query param
     const action = url.searchParams.get("action");
+    if (action && !isAdminRequest(req)) {
+      return new Response(JSON.stringify({ error: "unauthorized" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    // Log environment variables for diagnostics (admin-only actions)
+    const envStatus = action ? logEnvironmentVariables() : {};
     
     if (action === "backfill") {
       const marketId = url.searchParams.get("market");
@@ -1790,11 +1856,28 @@ Deno.serve(async (req) => {
             supabaseUrl: SUPABASE_URL || null,
             supabaseKeySet: !!SUPABASE_KEY,
             signingKeySet: !!SIGNING_KEY,
-            rpcUrl: RPC_URL || null,
+            rpcUrl: redactRpcUrl(RPC_URL) || null,
             coreVault: CORE_VAULT || null,
             smallPoolRelayers: getSmallPool().length,
             bigPoolRelayers: getBigPool().length,
           },
+          // Public addresses + gas balances of the liquidator pools (no key material).
+          relayers: await (async () => {
+            if (!RPC_URL) return [];
+            const pc = createPublicClient({ transport: http(RPC_URL) });
+            const all = [...getSmallPool(), ...getBigPool()];
+            return await Promise.all(
+              all.map(async (r) => {
+                let balance: string | null = null;
+                let nonce: number | null = null;
+                try {
+                  balance = formatUnits(await pc.getBalance({ address: r.address }), 18n);
+                  nonce = await pc.getTransactionCount({ address: r.address, blockTag: "pending" });
+                } catch { /* ignore */ }
+                return { pool: r.pool, address: r.address, hype: balance, pendingNonce: nonce };
+              })
+            );
+          })(),
         }),
         { headers: { "content-type": "application/json" } }
       );
