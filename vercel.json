@@ -71,6 +71,9 @@
     },
     "src/app/api/cron/rebalance-relayers/auto/route.ts": {
       "maxDuration": 120
+    },
+    "src/app/api/cron/deposit-retry/route.ts": {
+      "maxDuration": 120
     }
   },
   "env": {
@@ -79,11 +82,17 @@
   "crons": [
     {
       "path": "/api/cron/rebalance-relayers/auto",
-      "schedule": "*/1 * * * *"
+      "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/cron/deposit-retry",
+      "schedule": "*/5 * * * *"
     }
   ],
-  "regions": ["iad1"],
+  "regions": [
+    "iad1"
+  ],
   "github": {
     "silent": true
   }
-} 
+}

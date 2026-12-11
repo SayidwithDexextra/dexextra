@@ -1230,11 +1230,9 @@ export async function POST(request: NextRequest) {
                 if (supabase) {
                   await (supabase as any)
                     .from('bridge_deposits')
-                    .update({
-                      hub_tx_hash: delivered?.txHash || null,
-                      processed: true,
-                      credited_at: new Date().toISOString(),
-                    })
+                    // Only `processed` exists on bridge_deposits; the old update also wrote
+                    // hub_tx_hash/credited_at, which made the whole update fail silently.
+                    .update({ processed: true })
                     .eq('deposit_id', depositId)
                 }
               } catch {}

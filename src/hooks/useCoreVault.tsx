@@ -13,6 +13,7 @@ import { getReadProvider, getRunner, getChainId, getWsProvider, getSnapshotBlock
 import { getActiveEthereumProvider, type EthereumProvider } from '@/lib/wallet'
 import { getMagicProvider, magicRequestWithRetry, switchMagicChainWithRetry } from '@/lib/magic'
 import { recordVaultTransaction } from '@/lib/vaultTransactionService'
+import { buildWithdrawAuthMessage } from '@/lib/withdrawAuthMessage'
 
 // Module-level singletons to avoid duplicate watchers across multiple hook instances
 let coreVaultWatchersAttached = false;
@@ -825,6 +826,28 @@ export function useCoreVault(walletAddress?: string) {
     }
   }, [canMutate, writeAddress, fetchBalances, getWriteContracts]);
 
+  // Sign a plain-text message with the connected wallet (Magic or injected).
+  // personal_sign does not depend on the wallet's current chain.
+  const signWithdrawMessage = useCallback(async (message: string, address: string): Promise<string> => {
+    if (typeof window !== 'undefined') {
+      const preferred = window.localStorage.getItem('walletProvider')
+      const isMagic = preferred === 'magic'
+      const eip1193: EthereumProvider | undefined =
+        (isMagic ? (getMagicProvider() as any as EthereumProvider) : null) ??
+        (getActiveEthereumProvider() ?? ((window as any).ethereum as EthereumProvider | undefined)) ??
+        undefined
+      if (eip1193) {
+        const browserProvider = new ethers.BrowserProvider(eip1193 as any)
+        const signer = await browserProvider.getSigner(address)
+        return await signer.signMessage(message)
+      }
+    }
+    if (env.PRIVATE_KEY) {
+      return await new ethers.Wallet(env.PRIVATE_KEY).signMessage(message)
+    }
+    throw new Error('No wallet available to sign')
+  }, []);
+
   // Withdraw collateral — all withdrawals route through cross-chain to Arbitrum
   // Hub direct withdrawals removed (all liquidity is on Arbitrum spoke)
   const withdrawCollateral = useCallback(async (amount: string, preferredSpokeChainId?: number): Promise<WithdrawResult> => {
@@ -843,13 +866,38 @@ export function useCoreVault(walletAddress?: string) {
       const targetChain = preferredSpokeChainId || 42161;
       console.log(`[withdraw] Cross-chain withdrawal: ${requestedAmount.toFixed(6)} USDC → chain ${targetChain}`);
 
+      // Prove wallet ownership: the server only processes withdrawals signed
+      // by the withdrawing wallet (see src/lib/withdrawAuth.ts).
+      const amountStr = requestedAmount.toFixed(6);
+      const nonce =
+        typeof crypto !== 'undefined' && typeof (crypto as any).randomUUID === 'function'
+          ? (crypto as any).randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+      const issuedAt = new Date().toISOString();
+      const authMessage = buildWithdrawAuthMessage({
+        user: writeAddress,
+        amount: amountStr,
+        targetChainId: targetChain,
+        nonce,
+        issuedAt,
+      });
+      let signature: string;
+      try {
+        signature = await signWithdrawMessage(authMessage, writeAddress);
+      } catch (signErr: any) {
+        const msg = String(signErr?.message || signErr || '');
+        if (/reject|denied|cancel/i.test(msg)) throw new Error('Withdrawal cancelled: signature was rejected.');
+        throw new Error('Could not get a wallet signature for this withdrawal. Please reconnect your wallet and try again.');
+      }
+
       const res = await fetch('/api/withdraw/cross-chain', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           user: writeAddress,
-          amount: requestedAmount.toFixed(6),
+          amount: amountStr,
           targetChainId: targetChain,
+          auth: { signature, nonce, issuedAt },
         }),
       });
 
@@ -887,7 +935,7 @@ export function useCoreVault(walletAddress?: string) {
       console.error('Withdrawal failed:', err);
       throw err;
     }
-  }, [canMutate, writeAddress, fetchBalances]);
+  }, [canMutate, writeAddress, fetchBalances, signWithdrawMessage]);
 
   // Unified withdrawable = hub withdrawable + cross-chain credit, capped at available
   // balance (which already accounts for margin locked in open positions).

@@ -283,13 +283,46 @@ function sanitizeThresholds(t: Partial<RebalanceThresholds> | undefined): Rebala
 }
 
 // ── Provider ─────────────────────────────────────────────────────────────────
-function makeProvider(): ethers.JsonRpcProvider {
-  const rpcUrl =
-    process.env.RPC_URL ||
-    process.env.HYPERLIQUID_RPC_URL ||
-    'https://rpc.hyperliquid.xyz/evm'
+// staticNetwork stops ethers from looping on network detection when the RPC
+// errors (that loop used to hang every cron run until the 120s timeout).
+// If the primary RPC does not answer a quick probe, fall back to the backup
+// RPC and then the public HyperEVM endpoint.
+const PUBLIC_HYPEREVM_RPC = 'https://rpc.hyperliquid.xyz/evm'
+
+function buildProvider(rpcUrl: string, chainId: number): ethers.JsonRpcProvider {
+  const network = ethers.Network.from(chainId)
+  return new ethers.JsonRpcProvider(rpcUrl, network, { staticNetwork: network })
+}
+
+async function probe(provider: ethers.JsonRpcProvider, timeoutMs = 6000): Promise<boolean> {
+  try {
+    await Promise.race([
+      provider.getBlockNumber(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('rpc probe timeout')), timeoutMs)),
+    ])
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function makeProvider(): Promise<ethers.JsonRpcProvider> {
   const chainId = parseInt(process.env.CHAIN_ID || '999', 10)
-  return new ethers.JsonRpcProvider(rpcUrl, chainId)
+  const candidates = [
+    process.env.RPC_URL || process.env.HYPERLIQUID_RPC_URL,
+    process.env.RPC_URL_BACKUP,
+    PUBLIC_HYPEREVM_RPC,
+  ].filter((u, i, arr): u is string => !!u && arr.indexOf(u) === i)
+
+  for (let i = 0; i < candidates.length; i++) {
+    const provider = buildProvider(candidates[i], chainId)
+    if (i === candidates.length - 1 || (await probe(provider))) {
+      if (i > 0) console.warn(`[relayerBalanceMonitor] primary RPC unavailable, using fallback #${i}`)
+      return provider
+    }
+    provider.destroy()
+  }
+  return buildProvider(PUBLIC_HYPEREVM_RPC, chainId)
 }
 
 // ── Public: read-only status ─────────────────────────────────────────────────
@@ -307,7 +340,7 @@ export async function getBalanceSnapshot(
   poolsFilter?: PoolName[],
 ): Promise<BalanceSnapshot> {
   const thresholds = sanitizeThresholds(rawThresholds)
-  const provider = makeProvider()
+  const provider = await makeProvider()
   const allWallets = resolveAllRelayers()
   const filtered = poolsFilter && poolsFilter.length > 0
     ? allWallets.filter((w) => poolsFilter.includes(w.pool))
@@ -549,7 +582,7 @@ export async function rebalanceRelayers(rawOptions: RebalanceOptions = {}): Prom
     pools: rawOptions.pools,
   }
 
-  const provider = makeProvider()
+  const provider = await makeProvider()
   const warnings: string[] = []
 
   const allWallets = resolveAllRelayers()
