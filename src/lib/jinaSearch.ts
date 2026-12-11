@@ -134,14 +134,36 @@ export async function searchMetricSources(
     });
 
     let results: SearchResult[] = [];
+    let lastError: unknown = null;
+    let anyAttemptSucceeded = false;
     for (const attempt of attempts) {
-      const data = await fetchJina(attempt.query);
-      results = parse(data);
+      try {
+        const data = await fetchJina(attempt.query);
+        results = parse(data);
+        anyAttemptSucceeded = true;
+      } catch (err) {
+        // Jina answers 422 "No search results available" for queries it can't
+        // match (often the quoted OR modifiers). Treat any per-attempt failure
+        // as "try the next, simpler query" instead of aborting the whole search.
+        lastError = err;
+        results = [];
+        console.warn('[JinaSearch] Attempt failed, trying next query:', {
+          label: attempt.label,
+          error: err instanceof Error ? err.message.slice(0, 300) : String(err),
+        });
+        continue;
+      }
       console.log('[JinaSearch] Attempt complete:', {
         label: attempt.label,
         result_count: results.length,
       });
       if (results.length > 0) break;
+    }
+
+    // Only fail if every attempt errored for a reason other than "no results".
+    if (!anyAttemptSucceeded && results.length === 0 && lastError) {
+      const msg = lastError instanceof Error ? lastError.message : String(lastError);
+      if (!/No search results available|42206/.test(msg)) throw lastError;
     }
 
     console.log('[JinaSearch] Response received:', {
