@@ -21,8 +21,8 @@ const RPC_URL = Deno.env.get("HUB_RPC_URL") || "";
 const CORE_VAULT = Deno.env.get("CORE_VAULT_ADDRESS") || "";
 
 const BATCH_SIZE = (() => {
-  const n = parseInt(Deno.env.get("LIQ_RETRY_BATCH_SIZE") || "10", 10);
-  return Number.isFinite(n) && n > 0 ? n : 10;
+  const n = parseInt(Deno.env.get("LIQ_RETRY_BATCH_SIZE") || "3", 10);
+  return Number.isFinite(n) && n > 0 ? n : 3; // each job may wait up to 40s for a receipt
 })();
 
 const MAX_ATTEMPTS = (() => {
@@ -246,6 +246,58 @@ async function allocateNonce(
   }
 }
 
+function isNonceError(err: any): boolean {
+  const msg = String(err?.reason || err?.shortMessage || err?.message || err || "").toLowerCase();
+  return (
+    msg.includes("nonce too low") ||
+    msg.includes("nonce too high") ||
+    msg.includes("invalid nonce") ||
+    msg.includes("nonce has already been used") ||
+    msg.includes("replacement transaction underpriced") ||
+    msg.includes("already known")
+  );
+}
+
+// FIX (2026-12-11): jobs used to be marked done as soon as the tx was broadcast, so a
+// reverted or dropped liquidation was silently lost. Wait for the receipt (bounded so
+// a batch fits inside the edge-function time limit).
+async function waitForReceiptBounded(
+  publicClient: any,
+  tx: `0x${string}`
+): Promise<"success" | "reverted" | "timeout"> {
+  const deadline = Date.now() + 40_000;
+  while (Date.now() < deadline) {
+    try {
+      const r = await publicClient.getTransactionReceipt({ hash: tx });
+      if (r) return r.status === "success" ? "success" : "reverted";
+    } catch { /* not mined yet */ }
+    await new Promise((res) => setTimeout(res, 2_000));
+  }
+  return "timeout";
+}
+
+async function finishSentJob(
+  supabase: any,
+  publicClient: any,
+  jobId: number,
+  tx: `0x${string}`,
+  outcome: string
+): Promise<{ id: number; outcome: string; tx?: string }> {
+  const status = await waitForReceiptBounded(publicClient, tx);
+  if (status === "success") {
+    await supabase.rpc("complete_liq_job", { p_id: jobId, p_tx_hash: tx });
+    return { id: jobId, outcome, tx };
+  }
+  // Reverted or not yet mined: requeue. The next attempt's pre-check closes the job
+  // if the position is already gone (e.g. the tx landed late).
+  const r = await supabase.rpc("fail_or_requeue_liq_job", {
+    p_id: jobId,
+    p_error: `${status === "reverted" ? "tx_reverted" : "receipt_timeout"}:${tx}`,
+    p_max_attempts: MAX_ATTEMPTS,
+  });
+  return { id: jobId, outcome: r.data || "requeued", tx };
+}
+
 // ─────── Logging ───────
 
 function logStep(traceId: string, step: string, data: Record<string, any>) {
@@ -280,7 +332,7 @@ async function processJob(
       args: [walletHex, marketHex],
     })) as [bigint, boolean];
 
-    if (!hasPos || liqPrice === 0n) {
+    if (!hasPos) {
       await supabase.rpc("complete_liq_job", {
         p_id: job.id,
         p_tx_hash: null,
@@ -316,10 +368,12 @@ async function processJob(
     });
   } catch (simErr: any) {
     const msg = simErr?.shortMessage || simErr?.message || String(simErr);
+    // FIX (2026-12-11): the old check also matched any "insufficient" text (e.g. the
+    // relayer's "insufficient funds" for gas) and closed the job without liquidating.
+    const lower = msg.toLowerCase();
     if (
-      msg.includes("not liquidatable") ||
-      msg.includes("no position") ||
-      msg.includes("insufficient")
+      !isInsufficientFundsError(simErr) &&
+      (lower.includes("not liquidatable") || lower.includes("no position"))
     ) {
       await supabase.rpc("complete_liq_job", {
         p_id: job.id,
@@ -399,8 +453,7 @@ async function processJob(
         /* best-effort */
       }
 
-      await supabase.rpc("complete_liq_job", { p_id: job.id, p_tx_hash: tx });
-      return { id: job.id, outcome: "liquidated", tx };
+      return await finishSentJob(supabase, publicClient, job.id, tx, "liquidated");
     } catch (sendErr: any) {
       if (isInsufficientFundsError(sendErr)) {
         markLowBalance(relayer.address);
@@ -409,6 +462,14 @@ async function processJob(
           relayer: relayer.address,
           pool: relayer.pool,
           tried: `${candidates.indexOf(relayer) + 1}/${candidates.length}`,
+        });
+        continue;
+      }
+      if (isNonceError(sendErr)) {
+        logStep(traceId, "retry_relayer_nonce_error", {
+          jobId: job.id,
+          relayer: relayer.address,
+          reason: String(sendErr?.shortMessage || sendErr?.message || "").slice(0, 120),
         });
         continue;
       }
@@ -441,11 +502,7 @@ async function processJob(
               args: [marketHex, walletHex],
               nonce: Number(nonce2),
             });
-            await supabase.rpc("complete_liq_job", {
-              p_id: job.id,
-              p_tx_hash: tx2,
-            });
-            return { id: job.id, outcome: "liquidated_big_fallback", tx: tx2 };
+            return await finishSentJob(supabase, publicClient, job.id, tx2, "liquidated_big_fallback");
           } catch (bigErr: any) {
             if (isInsufficientFundsError(bigErr)) {
               markLowBalance(bigRelayer.address);
