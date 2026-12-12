@@ -42,7 +42,7 @@ function buildRedis(): { client: Redis | null; configReason: string } {
     (REDIS_URL.startsWith('https://') || REDIS_URL.startsWith('http://'))
   ) {
     return {
-      client: new Redis({ url: REDIS_URL, token: REDIS_TOKEN }),
+      client: new Redis({ url: REDIS_URL, token: REDIS_TOKEN, retry: { retries: 0 } }),
       configReason: 'rest+token',
     };
   }
@@ -59,6 +59,7 @@ function buildRedis(): { client: Redis | null; configReason: string } {
           client: new Redis({
             url: `https://${host}${port ? `:${port}` : ''}`,
             token,
+            retry: { retries: 0 },
           }),
           configReason: 'embedded-creds',
         };
@@ -127,6 +128,16 @@ const NOOP_RESULT_BASE = {
   pending: Promise.resolve(),
 };
 
+// Never let the limiter hold up a trade: a dead/slow Redis used to cost ~4-5s per cold
+// instance (client retries with backoff). Give up after this long and go NOOP.
+const REDIS_TIMEOUT_MS = 500;
+function withRedisTimeout<T>(p: Promise<T>): Promise<T> {
+  return Promise.race([
+    p,
+    new Promise<T>((_, reject) => setTimeout(() => reject(new Error('Redis timeout')), REDIS_TIMEOUT_MS)),
+  ]);
+}
+
 function noopResult(perMinute: number): LimitResult {
   return { ...NOOP_RESULT_BASE, limit: perMinute, remaining: perMinute };
 }
@@ -144,7 +155,7 @@ function wrapLimiter(perMinute: number): LimiterLike {
     async limit(identifier: string) {
       if (degraded) return noopResult(perMinute);
       try {
-        return await real.limit(identifier);
+        return await withRedisTimeout(real.limit(identifier));
       } catch (e: any) {
         degrade(extractFailureReason(e));
         return noopResult(perMinute);
@@ -184,7 +195,7 @@ export async function isCircuitBreakerOpen(): Promise<{
 }> {
   if (!redis || degraded) return { open: false };
   try {
-    const data = await redis.get(CIRCUIT_BREAKER_KEY);
+    const data = await withRedisTimeout(redis.get(CIRCUIT_BREAKER_KEY));
     if (!data) return { open: false };
     const parsed = typeof data === 'string' ? JSON.parse(data) : (data as any);
     return { open: true, reason: parsed?.reason, trippedAt: parsed?.trippedAt };
