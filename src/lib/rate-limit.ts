@@ -31,6 +31,9 @@ type LimiterLike = {
 };
 
 // ── Configure Redis (or null when not configured) ─────────────────────────
+// Upstash DB: dexetera-ratelimit (us-east-1, saved-mole-116563), created 2026-12-12 to replace the
+// deleted sharing-yak-45640 instance. Pay as you go with a $20/month budget cap; if the cap is hit
+// the DB stops and this module falls back to NOOP within 500ms.
 const REDIS_URL = process.env.REDIS_URL;
 const REDIS_TOKEN = process.env.REDIS_TOKEN;
 
