@@ -214,10 +214,6 @@ export default function Header() {
         return
       }
     } catch {}
-    // Fallback: old behavior
-    try {
-      router.push('/portfolio')
-    } catch {}
   }
 
   // Removed: direct ABIs and on-chain queries; rely on useCoreVault
