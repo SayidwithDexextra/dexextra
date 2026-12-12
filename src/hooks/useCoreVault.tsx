@@ -1,5 +1,6 @@
 'use client';
 
+import { computeMarginHealthy } from '@/lib/marginHealth';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { ethers } from 'ethers';
 import type { Address } from 'viem';
@@ -438,8 +439,15 @@ export function useCoreVault(walletAddress?: string) {
         realizedPnL,
         unrealizedPnL,
         _totalCommitted,
-        isHealthy
+        _isHealthyOnChain
       ] = marginSummary;
+      // On-chain flag mixes 6- and 18-decimal units; recompute it correctly.
+      const isHealthy = computeMarginHealthy({
+        totalCollateral6: totalCollateral,
+        realizedPnL18: realizedPnL,
+        unrealizedPnL18: unrealizedPnL,
+        totalCommitted6: _totalCommitted,
+      });
 
       // Ignore stale results if wallet switched while this async call was running.
       if (fetchSeqRef.current !== seq) return;
