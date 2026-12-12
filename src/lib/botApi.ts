@@ -8,6 +8,7 @@
  *   place trades for it through the existing gasless session path.
  * - Not geo-blocked (path is outside GEO_RESTRICTED_API_ROUTES in middleware).
  */
+import { computeMarginHealthy } from '@/lib/marginHealth';
 import { NextResponse } from 'next/server';
 import { ethers } from 'ethers';
 import crypto from 'crypto';
@@ -222,7 +223,12 @@ export async function readAccountState(address: string) {
       marginReservedForOrders: fmtUsdc(summary.marginReservedForOrders),
       realizedPnL: fmtPnl(summary.realizedPnL),
       unrealizedPnL: fmtPnl(summary.unrealizedPnL),
-      isMarginHealthy: Boolean(summary.isMarginHealthy),
+      isMarginHealthy: computeMarginHealthy({
+        totalCollateral6: summary.totalCollateral,
+        realizedPnL18: summary.realizedPnL,
+        unrealizedPnL18: summary.unrealizedPnL,
+        totalCommitted6: summary.totalMarginCommitted,
+      }),
     },
     positions: (positions as any[])
       .filter((p) => BigInt(p.size) !== 0n)
