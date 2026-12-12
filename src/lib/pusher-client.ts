@@ -765,6 +765,29 @@ export class PusherClientService {
   }
 
   /**
+   * Bind extra handlers on a channel without disturbing other subscribers.
+   * (subscribeToChannel skips binding when the channel is already subscribed.)
+   * Returns a function that unbinds only these handlers.
+   */
+  bindChannelEvents(
+    channelName: string,
+    eventHandlers: Record<string, (data: any) => void>
+  ): () => void {
+    const existing = this.pusher.channel(channelName);
+    const channel = existing || this.pusher.subscribe(channelName);
+    const created = !existing;
+    Object.entries(eventHandlers).forEach(([eventName, handler]) => channel.bind(eventName, handler));
+    return () => {
+      Object.entries(eventHandlers).forEach(([eventName, handler]) => {
+        try { channel.unbind(eventName, handler); } catch {}
+      });
+      if (created && !this.subscriptions.has(channelName)) {
+        try { this.pusher.unsubscribe(channelName); } catch {}
+      }
+    };
+  }
+
+  /**
    * Unsubscribe from a specific channel
    */
   unsubscribe(channelName: string): void {
