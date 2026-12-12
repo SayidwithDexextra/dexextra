@@ -1,7 +1,9 @@
 'use client';
 
 import React, { useState, useMemo, useEffect } from 'react';
-import { OrderBookLevelRow, type LevelFx } from '@/components/ui/OrderBookLevelRow';
+import { OrderBookLevelRow, OrderBookPendingRow, type LevelFx } from '@/components/ui/OrderBookLevelRow';
+import { usePusher } from '@/lib/pusher-client';
+import { useWallet } from '@/hooks/useWallet';
 import { useMarketData } from '@/contexts/MarketDataContext';
 import { useOrderBook as useLightweightOrderBookDirect } from '@/stores/lightweightOrderBookStore';
 import { useAllTrades, type OnChainTrade } from '@/hooks/useAllTrades';
@@ -670,6 +672,75 @@ export default function TransactionTable({ marketId, marketIdentifier, currentPr
     return { bids: buyOrders, asks: sellOrders };
   }, [obData?.depth, pendingOrders, depthOverlayTick, useLightweightState]);
 
+  // --- Pending orders: sent to the chain but not confirmed yet ---
+  // The server pushes "order-pending" to every open page the moment a limit order is sent,
+  // and "order-pending-resolved" when its receipt is seen. Pending rows show faded; when the
+  // real level appears they are swapped for the real row with a small confirm effect.
+  type PendingOrder = { id: string; side: 'BUY' | 'SELL'; price: number; size: number; at: number };
+  const pendingRef = React.useRef<Map<string, PendingOrder>>(new Map());
+  const [pendingTick, setPendingTick] = useState(0);
+  const pusherClient = usePusher();
+  const walletCtx = useWallet() as any;
+  const myAddressRef = React.useRef<string>('');
+  myAddressRef.current = String(walletCtx?.walletData?.address || '').toLowerCase();
+  const bestRef = React.useRef<{ bid: number; ask: number }>({ bid: 0, ask: 0 });
+  useEffect(() => {
+    pendingRef.current = new Map();
+    setPendingTick((t) => t + 1);
+  }, [validMarketIdentifier]);
+  useEffect(() => {
+    if (!pusherClient || !validMarketIdentifier) return;
+    const id = validMarketIdentifier;
+    const chans = Array.from(new Set([`market-${id}`, `market-${id.toUpperCase()}`]));
+    const drop = (key: string) => {
+      if (pendingRef.current.delete(key)) setPendingTick((t) => t + 1);
+    };
+    const onPending = (d: any) => {
+      const key = String(d?.id || '');
+      if (!key || pendingRef.current.has(key)) return;
+      const trader = String(d?.trader || '').toLowerCase();
+      if (trader && trader === myAddressRef.current) return; // the sender already sees their own order instantly
+      const side: 'BUY' | 'SELL' = d?.side === 'SELL' ? 'SELL' : 'BUY';
+      const price = Number(d?.price);
+      const size = Number(d?.size);
+      if (!(price > 0) || !(size > 0)) return;
+      const { bid, ask } = bestRef.current;
+      const crosses = side === 'BUY' ? ask > 0 && price >= ask : bid > 0 && price <= bid;
+      if (crosses) return; // it will trade right away, not rest on the book
+      pendingRef.current.set(key, { id: key, side, price, size, at: Date.now() });
+      setPendingTick((t) => t + 1);
+      setTimeout(() => drop(key), 30_000);
+    };
+    const onResolved = (d: any) => {
+      const key = String(d?.id || '');
+      if (!pendingRef.current.has(key)) return;
+      if (!d?.ok) { drop(key); return; }
+      // Confirmed on-chain: pull a fresh book now so the real row replaces the pending one.
+      window.dispatchEvent(new CustomEvent('ordersUpdated', {
+        detail: { symbol: id, source: 'pusher', eventType: 'pending-confirmed', txHash: key },
+      }));
+      setTimeout(() => drop(key), 8_000);
+    };
+    const offs = chans.map((c) => (pusherClient as any).bindChannelEvents?.(c, {
+      'order-pending': onPending,
+      'order-pending-resolved': onResolved,
+    }));
+    return () => { offs.forEach((off) => { try { off?.(); } catch {} }); };
+  }, [pusherClient, validMarketIdentifier]);
+  const hasPending = (side: 'BUY' | 'SELL') => {
+    for (const p of pendingRef.current.values()) if (p.side === side) return true;
+    return false;
+  };
+  // Merge pending rows into a side's display list (both sides display high -> low).
+  const mergePending = (levels: any[], side: 'BUY' | 'SELL') => {
+    const items: Array<{ order?: any; pending?: PendingOrder; price: number }> =
+      levels.map((o) => ({ order: o, price: Number(o.price || 0) }));
+    const ps = Array.from(pendingRef.current.values()).filter((p) => p.side === side);
+    if (!ps.length) return items;
+    for (const p of ps) items.push({ pending: p, price: p.price });
+    return items.sort((a, b) => (b.price - a.price) || ((a.pending ? 1 : 0) - (b.pending ? 1 : 0)));
+  };
+
   // --- "Make room and tag" effect: detect new price levels and size increases ---
   // Compares each refresh with the previous one (keyed by side + price) and records
   // an effect for levels that appeared or grew. Skips the first snapshot per market
@@ -700,6 +771,19 @@ export default function TransactionTable({ marketId, marketIdentifier, currentPr
         events.push([k, { kind: 'inc', delta: q - p, from: p, at: now }]);
       }
     });
+    // A pending order just landed: use the minimal confirm effect instead of the full one.
+    let pendingHit = false;
+    for (const ev of events) {
+      for (const [pk, p] of pendingRef.current) {
+        if (levelKey(p.side, p.price) === ev[0]) {
+          pendingRef.current.delete(pk);
+          pendingHit = true;
+          ev[1] = { ...ev[1], kind: 'confirm' };
+          break;
+        }
+      }
+    }
+    if (pendingHit) setPendingTick((t) => t + 1);
     if (events.length === 0 || events.length > 6) return; // >6 at once = reload, not live orders
     const fxMap = levelFxRef.current;
     for (const [k, v] of fxMap) if (now - v.at > 5000) fxMap.delete(k);
@@ -716,7 +800,7 @@ export default function TransactionTable({ marketId, marketIdentifier, currentPr
     if (!asksAutoScrollRef.current) return;
     // Ensure best ask (lowest) is visible nearest to the spread.
     el.scrollTop = el.scrollHeight;
-  }, [view, obData?.lastUpdated, asks.length]);
+  }, [view, obData?.lastUpdated, asks.length, pendingTick]);
 
   const orderBookHasOrders = (bids?.length || 0) + (asks?.length || 0) > 0;
   const dataFetchComplete = isConnected && !obLoading && !!obData?.lastUpdated;
@@ -749,6 +833,8 @@ export default function TransactionTable({ marketId, marketIdentifier, currentPr
     const fallback = obData?.bestAsk ?? 0;
     return (p ?? fallback) || 0;
   }, [asks, obData?.bestAsk]);
+
+  bestRef.current = { bid: bestBidPrice, ask: bestAskPrice };
 
   const formatTime = (timestamp: string) => {
     const date = new Date(timestamp);
@@ -867,7 +953,7 @@ export default function TransactionTable({ marketId, marketIdentifier, currentPr
                 className="overflow-y-auto orders-table-scroll flex-grow-0"
                 style={{ maxHeight: '200px' }}
               >
-                {asks.length === 0 ? (
+                {asks.length === 0 && !hasPending('SELL') ? (
                   <div className="text-[10px] text-t-fg text-center py-2">
                     No sell orders
                   </div>
@@ -875,7 +961,21 @@ export default function TransactionTable({ marketId, marketIdentifier, currentPr
                   <div className="space-y-0 flex flex-col justify-end">
                     {(() => {
                       const maxRemainingQuantity = Math.max(0, ...asks.map((o) => (o.quantity - o.filled_quantity)));
-                      return [...asks].map((order) => {
+                      return mergePending([...asks], 'SELL').map((item) => {
+                      if (item.pending) {
+                        return (
+                          <OrderBookPendingRow
+                            key={`pending-${item.pending.id}`}
+                            side="SELL"
+                            price={item.pending.price}
+                            size={item.pending.size}
+                            formatPrice={(p) => `$${p !== undefined && p !== null ? formatPriceDisplay(p, 4) : '0.0000'}`}
+                            formatAmount={(q) => formatAmountDisplay(q, 4, true)}
+                            formatTotal={(v) => formatCurrencyDisplay(v, true)}
+                          />
+                        );
+                      }
+                      const order = item.order;
                       const remainingQuantity = order.quantity - order.filled_quantity;
                       const fillPercentage = maxRemainingQuantity > 0 ? (remainingQuantity / maxRemainingQuantity) * 100 : 0;
                       
@@ -931,7 +1031,7 @@ export default function TransactionTable({ marketId, marketIdentifier, currentPr
                 <span className="text-[#00D084]">{bids.length} orders</span>
               </div>
               <div className="flex-1 overflow-y-auto orders-table-scroll">
-                {bids.length === 0 ? (
+                {bids.length === 0 && !hasPending('BUY') ? (
                   <div className="text-[10px] text-t-fg text-center py-2">
                     No buy orders
                   </div>
@@ -939,7 +1039,21 @@ export default function TransactionTable({ marketId, marketIdentifier, currentPr
                   <div className="space-y-0">
                     {(() => {
                       const maxRemainingQuantity = Math.max(0, ...bids.map((o) => (o.quantity - o.filled_quantity)));
-                      return bids.map((order) => {
+                      return mergePending(bids, 'BUY').map((item) => {
+                      if (item.pending) {
+                        return (
+                          <OrderBookPendingRow
+                            key={`pending-${item.pending.id}`}
+                            side="BUY"
+                            price={item.pending.price}
+                            size={item.pending.size}
+                            formatPrice={(p) => `$${p !== undefined && p !== null ? formatPriceDisplay(p, 4) : '0.0000'}`}
+                            formatAmount={(q) => formatAmountDisplay(q, 4, true)}
+                            formatTotal={(v) => formatCurrencyDisplay(v, true)}
+                          />
+                        );
+                      }
+                      const order = item.order;
                       const remainingQuantity = order.quantity - order.filled_quantity;
                       const fillPercentage = maxRemainingQuantity > 0 ? (remainingQuantity / maxRemainingQuantity) * 100 : 0;
                       
