@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useMemo, useEffect } from 'react';
-import { AnimatedOrderRow } from '@/components/ui/AnimatedOrderRow';
+import { OrderBookLevelRow, type LevelFx } from '@/components/ui/OrderBookLevelRow';
 import { useMarketData } from '@/contexts/MarketDataContext';
 import { useOrderBook as useLightweightOrderBookDirect } from '@/stores/lightweightOrderBookStore';
 import { useAllTrades, type OnChainTrade } from '@/hooks/useAllTrades';
@@ -670,6 +670,44 @@ export default function TransactionTable({ marketId, marketIdentifier, currentPr
     return { bids: buyOrders, asks: sellOrders };
   }, [obData?.depth, pendingOrders, depthOverlayTick, useLightweightState]);
 
+  // --- "Make room and tag" effect: detect new price levels and size increases ---
+  // Compares each refresh with the previous one (keyed by side + price) and records
+  // an effect for levels that appeared or grew. Skips the first snapshot per market
+  // and bulk reloads so a page load doesn't light up the whole book.
+  const prevLevelsRef = React.useRef<Map<string, number> | null>(null);
+  const levelFxRef = React.useRef<Map<string, LevelFx>>(new Map());
+  const [, setLevelFxTick] = useState(0);
+  const levelKey = (side: 'BUY' | 'SELL', price: number) => `${side}:${Number(price || 0).toFixed(8)}`;
+  useEffect(() => {
+    prevLevelsRef.current = null;
+    levelFxRef.current = new Map();
+  }, [validMarketIdentifier, obData?.orderBookAddress]);
+  useEffect(() => {
+    if (view !== 'orderbook') return;
+    const cur = new Map<string, number>();
+    for (const o of asks) cur.set(levelKey('SELL', o.price || 0), Number(o.quantity || 0) - Number(o.filled_quantity || 0));
+    for (const o of bids) cur.set(levelKey('BUY', o.price || 0), Number(o.quantity || 0) - Number(o.filled_quantity || 0));
+    const prev = prevLevelsRef.current;
+    prevLevelsRef.current = cur;
+    if (!prev || prev.size === 0) return; // first snapshot: no effects
+    const now = Date.now();
+    const events: Array<[string, LevelFx]> = [];
+    cur.forEach((q, k) => {
+      const p = prev.get(k);
+      if (p === undefined) {
+        if (q > 0) events.push([k, { kind: 'new', delta: q, from: 0, at: now }]);
+      } else if (q > p * (1 + 1e-9) + 1e-12) {
+        events.push([k, { kind: 'inc', delta: q - p, from: p, at: now }]);
+      }
+    });
+    if (events.length === 0 || events.length > 6) return; // >6 at once = reload, not live orders
+    const fxMap = levelFxRef.current;
+    for (const [k, v] of fxMap) if (now - v.at > 5000) fxMap.delete(k);
+    for (const [k, v] of events) fxMap.set(k, v);
+    setLevelFxTick((t) => t + 1);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [asks, bids, view]);
+
   // Auto-scroll asks to bottom when pinned.
   useEffect(() => {
     if (view !== 'orderbook') return;
@@ -840,36 +878,20 @@ export default function TransactionTable({ marketId, marketIdentifier, currentPr
                       return [...asks].map((order) => {
                       const remainingQuantity = order.quantity - order.filled_quantity;
                       const fillPercentage = maxRemainingQuantity > 0 ? (remainingQuantity / maxRemainingQuantity) * 100 : 0;
-                      const lineUsd = (remainingQuantity * (order.price || 0));
                       
                       return (
-                        <AnimatedOrderRow
-                          key={order.order_id}
-                          orderId={order.order_id}
+                        <OrderBookLevelRow
+                          key={levelKey('SELL', order.price || 0)}
                           side="SELL"
-                          isNew={false}
-                          animationDelay={0}
-                          className="hover:bg-t-card-hover transition-colors group"
-                        >
-                          {/* Background depth bar */}
-                          <div 
-                            className="absolute right-0 top-0 h-full opacity-10 bg-[#FF4747]"
-                            style={{ width: `${fillPercentage}%` }}
-                          />
-                          
-                          {/* Content */}
-                          <div className="relative grid grid-cols-[2fr_1.5fr_1.5fr] gap-2 py-0.5 px-1 text-[11px]">
-                            <div className="flex items-center justify-center text-[#FF4747] font-mono font-medium tabular-nums">
-                              ${order.price !== undefined && order.price !== null ? formatPriceDisplay(order.price, 4) : '0.0000'}
-                            </div>
-                            <div className="flex items-center justify-center text-t-fg-label font-mono tabular-nums">
-                              {formatAmountDisplay(remainingQuantity, 4, true)}
-                            </div>
-                            <div className="flex items-center justify-center text-t-fg font-mono text-[10px] tabular-nums">
-                              {formatCurrencyDisplay(lineUsd, true)}
-                            </div>
-                          </div>
-                        </AnimatedOrderRow>
+                          price={order.price || 0}
+                          remaining={remainingQuantity}
+                          fillPercentage={fillPercentage}
+                          fx={levelFxRef.current.get(levelKey('SELL', order.price || 0))}
+                          formatPrice={(p) => `$${p !== undefined && p !== null ? formatPriceDisplay(p, 4) : '0.0000'}`}
+                          formatAmount={(q) => formatAmountDisplay(q, 4, true)}
+                          formatTotal={(v) => formatCurrencyDisplay(v, true)}
+                          formatDelta={(q) => formatAmountDisplay(q, 4, true)}
+                        />
                       );
                     }) })()}
                   </div>
@@ -920,36 +942,20 @@ export default function TransactionTable({ marketId, marketIdentifier, currentPr
                       return bids.map((order) => {
                       const remainingQuantity = order.quantity - order.filled_quantity;
                       const fillPercentage = maxRemainingQuantity > 0 ? (remainingQuantity / maxRemainingQuantity) * 100 : 0;
-                      const lineUsd = (remainingQuantity * (order.price || 0));
                       
                       return (
-                        <AnimatedOrderRow
-                          key={order.order_id}
-                          orderId={order.order_id}
+                        <OrderBookLevelRow
+                          key={levelKey('BUY', order.price || 0)}
                           side="BUY"
-                          isNew={false}
-                          animationDelay={0}
-                          className="hover:bg-t-card-hover transition-colors group"
-                        >
-                          {/* Background depth bar */}
-                          <div 
-                            className="absolute left-0 top-0 h-full opacity-10 bg-[#00D084]"
-                            style={{ width: `${fillPercentage}%` }}
-                          />
-                          
-                          {/* Content */}
-                          <div className="relative grid grid-cols-[2fr_1.5fr_1.5fr] gap-2 py-0.5 px-1 text-[11px]">
-                            <div className="flex items-center justify-center text-[#00D084] font-mono font-medium tabular-nums">
-                              ${order.price !== undefined && order.price !== null ? formatPriceDisplay(order.price, 4) : '0.0000'}
-                            </div>
-                            <div className="flex items-center justify-center text-t-fg-label font-mono tabular-nums">
-                              {formatAmountDisplay(remainingQuantity, 4, true)}
-                            </div>
-                            <div className="flex items-center justify-center text-t-fg font-mono text-[10px] tabular-nums">
-                              {formatCurrencyDisplay(lineUsd, true)}
-                            </div>
-                          </div>
-                        </AnimatedOrderRow>
+                          price={order.price || 0}
+                          remaining={remainingQuantity}
+                          fillPercentage={fillPercentage}
+                          fx={levelFxRef.current.get(levelKey('BUY', order.price || 0))}
+                          formatPrice={(p) => `$${p !== undefined && p !== null ? formatPriceDisplay(p, 4) : '0.0000'}`}
+                          formatAmount={(q) => formatAmountDisplay(q, 4, true)}
+                          formatTotal={(v) => formatCurrencyDisplay(v, true)}
+                          formatDelta={(q) => formatAmountDisplay(q, 4, true)}
+                        />
                       );
                     }) })()}
                   </div>
