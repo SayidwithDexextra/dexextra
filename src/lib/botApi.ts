@@ -267,15 +267,17 @@ export async function readOpenOrders(address: string, market: BotMarket) {
 }
 
 /** Best-effort decode of order/fill events from a trade receipt. */
-export async function decodeTradeReceipt(txHash: string, orderBook: string, trader: string) {
+export async function decodeTradeReceipt(txHash: string, orderBook: string, trader: string, waitMs = 45000) {
   try {
     const provider = botProvider();
-    let rc = await provider.getTransactionReceipt(txHash);
-    for (let i = 0; !rc && i < 8; i++) {
-      await new Promise((r) => setTimeout(r, 750));
-      rc = await provider.getTransactionReceipt(txHash);
+    // Small-block trades confirm in ~1-2s; big-block trades (most market orders) can take ~60s.
+    const deadline = Date.now() + Math.max(0, waitMs);
+    let rc = await provider.getTransactionReceipt(txHash).catch(() => null);
+    while (!rc && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 1500));
+      rc = await provider.getTransactionReceipt(txHash).catch(() => null);
     }
-    if (!rc) return { status: 'pending' as const };
+    if (!rc) return { status: 'pending' as const, message: 'Not confirmed yet. Check later with GET /api/bot/v1/tx?hash=...' };
     const iface = new ethers.Interface(OB_READ_ABI);
     const out: any = { status: rc.status === 1 ? 'confirmed' : 'reverted', blockNumber: rc.blockNumber, orderIds: [] as string[], restingOrderIds: [] as string[], fills: [] as any[], cancelled: [] as string[] };
     const t = trader.toLowerCase();
@@ -295,6 +297,14 @@ export async function decodeTradeReceipt(txHash: string, orderBook: string, trad
         }
       }
     }
+    let filled = 0n, notional = 0n;
+    for (const f of out.fills) {
+      const q = ethers.parseUnits(f.size, BOT_SIZE_DECIMALS);
+      filled += q;
+      notional += (q * ethers.parseUnits(f.price, BOT_PRICE_DECIMALS)) / 10n ** 18n;
+    }
+    out.filledSize = fmtSize(filled);
+    out.avgFillPrice = filled > 0n ? fmtPrice((notional * 10n ** 18n) / filled) : null;
     return out;
   } catch {
     return { status: 'unknown' as const };

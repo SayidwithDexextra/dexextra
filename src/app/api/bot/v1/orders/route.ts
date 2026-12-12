@@ -8,7 +8,7 @@ import { ethers } from 'ethers';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
-export const maxDuration = 60;
+export const maxDuration = 120;
 
 function relayFailure(status: number, json: any) {
   const code = status >= 400 && status < 600 ? status : 502;
@@ -59,7 +59,8 @@ export async function POST(req: Request) {
     const { status, json } = await relaySessionTrade(payload, trader);
     if (status >= 400 || !json?.txHash) return relayFailure(status, json);
 
-    const result = await decodeTradeReceipt(json.txHash, market.market_address, trader);
+    const waitMs = body?.wait === false ? 0 : 45000;
+    const result = await decodeTradeReceipt(json.txHash, market.market_address, trader, waitMs);
     return NextResponse.json({
       ok: result?.status !== 'reverted',
       address: trader,
@@ -151,7 +152,7 @@ export async function DELETE(req: Request) {
         results.push({ orderId: id, ok: false, error: json?.error || 'cancel_failed', message: json?.message });
         continue;
       }
-      const r = await decodeTradeReceipt(json.txHash, market.market_address, trader);
+      const r = await decodeTradeReceipt(json.txHash, market.market_address, trader, 20000);
       results.push({ orderId: id, ok: r?.status !== 'reverted', txHash: json.txHash, status: r?.status });
     }
     const allOk = results.every((r) => r.ok);
