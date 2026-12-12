@@ -6,6 +6,7 @@ import { sendWithNonceRetry, withRelayer, isInsufficientFundsError } from '@/lib
 import { loadRelayerPoolFromEnv, loadAllSessionRelayerAddresses } from '@/lib/relayerKeys';
 import { computeRelayerProof } from '@/lib/relayerMerkle';
 import { supabaseAdmin } from '@/lib/supabase-admin';
+import { broadcastOrderPending, broadcastOrderResolved } from '@/lib/orderbookPendingBroadcast';
 import { gaslessTradeRateLimit, gaslessTradeGlobalRateLimit, tripCircuitBreaker, isCircuitBreakerOpen } from '@/lib/rate-limit';
 
 class HttpError extends Error {
@@ -1293,6 +1294,10 @@ export async function POST(req: Request) {
       logTiming('tx_broadcasted_retry');
     }
     
+    // Show the order as pending on every open market page right away (limit placements only).
+    await broadcastOrderPending({ method, orderBook, txHash: tx.hash, params, message });
+    logTiming('pending_broadcast');
+
     logTiming('before_history_persist');
     
     // Persist *placement* history only.
@@ -1323,6 +1328,7 @@ export async function POST(req: Request) {
     if (Number.isFinite(waitConfirms) && waitConfirms > 0) {
       const rc = await provider.waitForTransaction(tx.hash, waitConfirms);
       const status = (rc as any)?.status;
+      await broadcastOrderResolved({ method, orderBook, txHash: tx.hash, ok: status !== 0 });
       console.log('[GASLESS][API][trade] relayed', { txHash: tx.hash, blockNumber: rc?.blockNumber, status });
       console.log('[UpGas][API][trade] relayed', { txHash: tx.hash, blockNumber: rc?.blockNumber, status });
       if (typeof status === 'number' && status === 0) {
@@ -1422,6 +1428,7 @@ export async function POST(req: Request) {
       }
       if (lastRc) {
         const status = (lastRc as any)?.status;
+        await broadcastOrderResolved({ method, orderBook, txHash: tx.hash, ok: status !== 0 });
         console.log('[UpGas][API][trade] polled receipt', { txHash: tx.hash, blockNumber: lastRc?.blockNumber, status });
         if (typeof status === 'number' && status === 0) {
           // Same retry-to-big logic as above for fast-revert polling path.

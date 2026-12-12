@@ -7,9 +7,11 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
  * - new level: the row grows open (pushing neighbours), tints briefly, size counts up from 0,
  *   and a "+size" tag appears over the total for ~1.8s
  * - more size added to an existing level: size counts up and the "+delta" tag appears
+ * - 'confirm': a level that was shown as a faded pending row just landed on-chain.
+ *   Minimal: the row fades to full strength and a thin edge line flashes once. No tag, no count-up.
  * Respects prefers-reduced-motion (no motion, tag only).
  */
-export type LevelFx = { kind: 'new' | 'inc'; delta: number; from: number; at: number };
+export type LevelFx = { kind: 'new' | 'inc' | 'confirm'; delta: number; from: number; at: number };
 
 interface OrderBookLevelRowProps {
   side: 'BUY' | 'SELL';
@@ -46,6 +48,7 @@ export function OrderBookLevelRow({
   const color = isSell ? '#FF4747' : '#00D084';
   const rowRef = useRef<HTMLDivElement | null>(null);
   const tintRef = useRef<HTMLDivElement | null>(null);
+  const edgeRef = useRef<HTMLDivElement | null>(null);
   const playedAtRef = useRef<number>(0);
   const reduced = usePrefersReducedMotion();
 
@@ -63,6 +66,19 @@ export function OrderBookLevelRow({
     if (!fx || fx.at === playedAtRef.current) return;
     if (Date.now() - fx.at > FX_MAX_AGE_MS) return;
     playedAtRef.current = fx.at;
+
+    if (fx.kind === 'confirm') {
+      setShownQty(remaining);
+      if (reduced) return;
+      if (fx.from === 0 && rowRef.current && typeof rowRef.current.animate === 'function') {
+        rowRef.current.animate([{ opacity: 0.45 }, { opacity: 1 }], { duration: 300, easing: 'ease-out' });
+      }
+      edgeRef.current?.animate?.(
+        [{ opacity: 1 }, { opacity: 0 }],
+        { duration: 900, delay: 150, easing: 'ease-out', fill: 'both' }
+      );
+      return;
+    }
 
     setTag({ text: `+${formatDelta(fx.delta)}`, key: fx.at });
     const tagTimer = window.setTimeout(() => setTag(null), 1800);
@@ -122,6 +138,12 @@ export function OrderBookLevelRow({
         className="absolute inset-0 pointer-events-none"
         style={{ background: isSell ? 'rgba(255,71,71,0.18)' : 'rgba(0,208,132,0.18)', opacity: 0 }}
       />
+      {/* Confirm edge line (only visible during the confirm effect) */}
+      <div
+        ref={edgeRef}
+        className="absolute left-0 top-0 bottom-0 w-[2px] pointer-events-none"
+        style={{ background: color, opacity: 0 }}
+      />
       {/* Content */}
       <div className="relative grid grid-cols-[2fr_1.5fr_1.5fr] gap-2 py-0.5 px-1 text-[11px]">
         <div className="flex items-center justify-center font-mono font-medium tabular-nums" style={{ color }}>
@@ -161,6 +183,51 @@ export function OrderBookLevelRow({
         }
         @media (prefers-reduced-motion: reduce) {
           .ob-level-tag { animation: none; }
+        }
+      `}</style>
+    </div>
+  );
+}
+
+/**
+ * An order that has been sent but is not on-chain yet. Shown faded, with no depth bar.
+ * Removed when it confirms (the real level then plays the 'confirm' effect) or fails.
+ */
+export function OrderBookPendingRow({
+  side, price, size, formatPrice, formatAmount, formatTotal,
+}: {
+  side: 'BUY' | 'SELL';
+  price: number;
+  size: number;
+  formatPrice: (p: number) => string;
+  formatAmount: (q: number) => string;
+  formatTotal: (usd: number) => string;
+}) {
+  const color = side === 'SELL' ? '#FF4747' : '#00D084';
+  return (
+    <div className="ob-pending-row relative overflow-hidden" title="Pending: waiting for the blockchain to confirm">
+      <div className="relative grid grid-cols-[2fr_1.5fr_1.5fr] gap-2 py-0.5 px-1 text-[11px]">
+        <div className="flex items-center justify-center font-mono font-medium tabular-nums" style={{ color }}>
+          {formatPrice(price)}
+        </div>
+        <div className="flex items-center justify-center text-t-fg-label font-mono tabular-nums">
+          {formatAmount(size)}
+        </div>
+        <div className="flex items-center justify-center text-t-fg font-mono text-[10px] tabular-nums">
+          {formatTotal(size * (price || 0))}
+        </div>
+      </div>
+      <style jsx>{`
+        .ob-pending-row {
+          opacity: 0.45;
+          animation: obPendingIn 200ms ease-out;
+        }
+        @keyframes obPendingIn {
+          from { opacity: 0; }
+          to { opacity: 0.45; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .ob-pending-row { animation: none; }
         }
       `}</style>
     </div>

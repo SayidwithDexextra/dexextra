@@ -230,7 +230,7 @@ export async function GET(req: NextRequest): Promise<NextResponse<LiveResponse |
     const cacheKey = `${chainId}:${String(orderBookAddress || '').toLowerCase()}:${String(symbol || '').toLowerCase()}:${levels}`;
     const cache = getCache();
 
-    const TTL_MS = 1250;
+    const TTL_MS = 500; // keep book reads fresh; was 1250
     const cached = cache.get(cacheKey);
     if (cached && Date.now() - cached.ts < TTL_MS) {
       const res = NextResponse.json({
@@ -239,7 +239,7 @@ export async function GET(req: NextRequest): Promise<NextResponse<LiveResponse |
         cacheAgeMs: Date.now() - cached.ts,
         data: cached.data,
       } satisfies LiveResponse);
-      res.headers.set('Cache-Control', 'public, s-maxage=1, stale-while-revalidate=4');
+      res.headers.set('Cache-Control', 'public, max-age=0, s-maxage=1');
       return res;
     }
 
@@ -454,7 +454,7 @@ export async function GET(req: NextRequest): Promise<NextResponse<LiveResponse |
       cacheAgeMs: 0,
       data,
     } satisfies LiveResponse);
-    res.headers.set('Cache-Control', 'public, s-maxage=1, stale-while-revalidate=4');
+    res.headers.set('Cache-Control', 'public, max-age=0, s-maxage=1');
     return res;
   } catch (e: any) {
     return NextResponse.json({ ok: false, error: e?.message || 'failed' }, { status: 500 });
