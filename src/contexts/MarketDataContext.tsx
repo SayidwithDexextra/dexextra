@@ -143,13 +143,14 @@ export function MarketDataProvider({ symbol, children, tickerEnabled = true }: P
 
     const POLL_INTERVAL = 2000; // 2 seconds for snappy updates
 
-    const refreshOrderBook = async () => {
+    const refreshOrderBook = async (bust = false) => {
       const now = Date.now();
       pollCountRef.current += 1;
       const pollNum = pollCountRef.current;
 
       try {
-        const url = `/api/orderbook/live?symbol=${encodeURIComponent(symbol)}&levels=25`;
+        // bust=true skips the CDN copy (used right after an order confirms)
+        const url = `/api/orderbook/live?symbol=${encodeURIComponent(symbol)}&levels=25${bust ? `&_=${now}` : ''}`;
         const response = await fetch(url);
         
         if (!response.ok) {
@@ -193,7 +194,7 @@ export function MarketDataProvider({ symbol, children, tickerEnabled = true }: P
     refreshOrderBook();
 
     // Set up interval
-    pollIntervalRef.current = setInterval(refreshOrderBook, POLL_INTERVAL);
+    pollIntervalRef.current = setInterval(() => refreshOrderBook(), POLL_INTERVAL);
 
     // Listen for ordersUpdated events - but skip refresh for local optimistic updates
     // since those are already reflected in the zustand store (prevents flicker)
@@ -210,8 +211,14 @@ export function MarketDataProvider({ symbol, children, tickerEnabled = true }: P
         return;
       }
       
+      // A pending order just confirmed: read the fresh book now, then once more in case the RPC lagged a block
+      if (String(detail?.eventType || '') === 'pending-confirmed') {
+        refreshOrderBook(true);
+        setTimeout(() => refreshOrderBook(true), 900);
+        return;
+      }
       // For external events (pusher, webhooks), schedule a refresh
-      setTimeout(refreshOrderBook, 500);
+      setTimeout(() => refreshOrderBook(), 500);
     };
 
     window.addEventListener('ordersUpdated', handleOrdersUpdated);
