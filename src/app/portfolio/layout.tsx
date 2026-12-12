@@ -1,15 +1,6 @@
-import { FC, ReactNode } from 'react'
+import { ReactNode } from 'react'
 
-interface PortfolioLayoutProps {
-  children: ReactNode
+// /portfolio is retired and redirects to the home page (see page.tsx).
+export default function PortfolioLayout({ children }: { children: ReactNode }) {
+  return <>{children}</>
 }
-
-const PortfolioLayout: FC<PortfolioLayoutProps> = ({ children }) => {
-  return (
-    <div className="min-h-screen bg-[#0F0F0F]">
-      {children}
-    </div>
-  )
-}
-
-export default PortfolioLayout

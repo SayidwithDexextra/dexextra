@@ -1,16 +1,7 @@
-import { Metadata } from 'next'
-import { PortfolioDashboard } from '@/components/PortfolioV2'
+import { redirect } from 'next/navigation'
 
-export const metadata: Metadata = {
-  title: 'Portfolio | DexEtera',
-  description: 'View and manage your DexEtera portfolio positions and performance',
-  keywords: 'portfolio, trading, assets, performance, DexEtera',
-}
-
+// The standalone /portfolio page was retired on 2026-12-12 (Sayid: no longer used).
+// Account details live in the header's portfolio panel. Old links land on the home page.
 export default function PortfolioPage() {
-  return (
-    <main>
-      <PortfolioDashboard />
-    </main>
-  )
+  redirect('/')
 }
